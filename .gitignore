@@ -22,3 +22,7 @@ data/
 models/
 weights/
 snapshots/
+benchmarks/
+results/
+*.parquet
+*.jsonl

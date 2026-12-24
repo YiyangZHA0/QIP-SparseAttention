@@ -1,9 +1,0 @@
-{
-  "real_rows": 2640704,
-  "edge_rows": 1290,
-  "max_error_hard": 9.992007221626409e-15,
-  "max_error_boltzmann": 5.88418203051333e-15,
-  "gpu": "NVIDIA GeForce RTX 4090",
-  "torch": "2.14.0a0+4fdf77b940.nv26.08",
-  "triton": "3.8.0"
-}

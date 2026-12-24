@@ -4,10 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qip-sparse-attention"
-version = "0.1.0"
+version = "0.2.0"
 description = "Finite-precision quantum inner product simulation for sparse KV selection"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.5"]
 
 [tool.setuptools]
 packages = ["qip_sparse_attention"]
+
+[tool.setuptools.package-data]
+qip_sparse_attention = ["cpu_readout.cpp"]

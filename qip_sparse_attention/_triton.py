@@ -68,6 +68,8 @@ def _stream(K, Id, Group, Width, U, C, Q, Norm, Cut, Temp, Grid,
 
 
 def stream(keys, ids, group, width, u, center, query, norm, cut, temp, grid, soft):
+    if grid.numel() != 128:
+        raise ValueError('The fused kernel requires an 8-bit phase grid')
     n = group.numel()
     mean = query.new_empty(n)
     pos = ids.new_empty((3, n))
@@ -78,19 +80,3 @@ def stream(keys, ids, group, width, u, center, query, norm, cut, temp, grid, sof
                       cut.contiguous(), temp.contiguous(), grid, pos, data, mean,
                       keys.stride(0), n, ids.shape[0], soft, num_warps=1, enable_fp_fusion=False)
     return pos, data, mean
-
-
-@triton.jit
-def _check(X, Scale, Cut, T, Grid, Out, SOFT: tl.constexpr):
-    b = tl.program_id(0)
-    d = tl.arange(0, 128)
-    value = _accept(tl.load(X + b), tl.load(Scale + b), tl.load(Cut + b),
-                    tl.load(T + b), tl.load(Grid + d), d, SOFT)
-    tl.store(Out + b, value)
-
-
-def check_prob(x, scale, cut, temp, grid, soft):
-    out = torch.empty_like(x)
-    _check[(x.numel(),)](x, scale, cut, temp, grid, out, soft,
-                         num_warps=1, enable_fp_fusion=False)
-    return out

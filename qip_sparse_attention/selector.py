@@ -1,4 +1,5 @@
-"""Two-stage 8-bit selector. Same public random draws, bucket geometry and quotas as R52."""
+"""Adaptive two-stage Key index sampling with finite-precision QIP."""
+from dataclasses import dataclass
 import math
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -9,14 +10,60 @@ ARMS = ("CC", "CQ", "QC", "QQ", "CA", "CR", "CI", "C6")
 D, B = 128, 128
 
 
+@dataclass(frozen=True)
+class KVLayout:
+    """Capacity includes 32 initial positions, a tail, evidence and 128 winners."""
+
+    capacity: int = 480
+    recent: int = 320
+    shift: float = 0.5
+
+    def __post_init__(self):
+        if type(self.capacity) is not int or type(self.recent) is not int:
+            raise TypeError("capacity and recent must be integers")
+        if self.recent < 128 or self.evidence_count < 0:
+            raise ValueError("Need at least 128 recent positions and room for all winners")
+        if not math.isfinite(self.shift) or self.shift < 0:
+            raise ValueError("shift must be a finite nonnegative multiplier")
+
+    @property
+    def evidence_count(self):
+        return self.capacity - 32 - self.recent - B
+
+
+def _partition(n, device, layout, priority):
+    """Leave free positions in chronological order before interleaving."""
+    if n < layout.capacity - B + 10 * B:
+        raise ValueError("Need at least ten free positions per bucket")
+    positions = torch.arange(n, device=device)
+    end = n - layout.recent
+    anchors = torch.cat([positions[:32], positions[end:]])
+    count = layout.evidence_count
+    if count == 0:
+        if priority is not None:
+            raise ValueError("This layout has no evidence slots")
+        return anchors, positions[32:end]
+    if priority is None:
+        raise ValueError("Supply one priority score per prefix position")
+    scores = torch.as_tensor(priority, device=device)
+    if scores.shape != (n,) or scores.is_complex() or not torch.isfinite(scores).all():
+        raise ValueError("priority must have shape [prefix] with finite real scores")
+    # A stable ordering assigns tied tokens to the earliest available positions.
+    indices = torch.argsort(scores[32:end].double(), descending=True, stable=True)
+    anchors = torch.cat([anchors, indices[:count] + 32])
+    free = torch.ones(n, dtype=torch.bool, device=device)
+    free[anchors] = False
+    return anchors, positions[free]
+
+
 @torch.no_grad()
-def prepare(keys, queries, thresholds):
+def prepare(keys, queries, thresholds, *, layout=KVLayout(), priority=None):
     """Prepare per-group calibration. keys [G,N,128], queries [G,H,128] stacked
     across the intended probe positions/heads. thresholds are dimensionless multipliers.
     Supply only the prefix as keys, excluding any suffix and generation capacity.
     """
-    if keys.ndim != 3 or keys.shape[2] != D or keys.shape[1] < 352 + 10 * B:
-        raise ValueError("Expected [groups, >=1632 prefix positions, 128] keys")
+    if keys.ndim != 3 or keys.shape[2] != D or keys.shape[1] == 0:
+        raise ValueError("Expected [groups, prefix positions, 128] keys")
     n = keys.shape[1]
     if queries.ndim != 3 or queries.shape[0] != len(keys) or queries.shape[2] != D:
         raise ValueError("Expected [groups, probes, 128] queries")
@@ -26,13 +73,14 @@ def prepare(keys, queries, thresholds):
         raise TypeError("Keys and queries must have real floating-point dtypes")
     q = queries.double()
     dev = keys.device
+    anchor, free = _partition(n, dev, layout, priority)
     tail = keys[:, -128:].double()
     center = tail.mean(1, keepdim=True)
     v = tail - center
     pilot = torch.bmm(q, v.transpose(1, 2)) / math.sqrt(D)
     avg = (q / pilot.square().mean(-1, keepdim=True).sqrt().clamp_min(.35)).mean(1)
     tail_scores = (v * avg[:, None]).sum(-1) / math.sqrt(D)
-    # R52 computes cut before sorting the calibration scores and Boltzmann
+    # Compute the cut before sorting the calibration scores and Boltzmann
     # temperature after sorting them. Preserve both reduction orders.
     rms = tail_scores.square().mean(1, keepdim=True).sqrt().clamp_min(1e-7)
     soft_rms = tail_scores.sort(dim=-1).values.square().mean(1, keepdim=True).sqrt().clamp_min(1e-7)
@@ -42,8 +90,6 @@ def prepare(keys, queries, thresholds):
     if not torch.isfinite(th).all():
         raise ValueError("Thresholds must be finite")
     j = torch.arange(B, device=dev)
-    free = torch.arange(32, n - 320, device=dev)
-    anchor = torch.cat([torch.arange(32, device=dev), torch.arange(n-320, n, device=dev)])
     return SimpleNamespace(n=n, G=len(keys), j=j, free=free, anchor=anchor,
                            w=(len(free) + B - 1 - j) // B, w_min=len(free)//B,
                            w_max=(len(free)+B-1)//B, avg=avg, c=center,
@@ -83,29 +129,69 @@ def _slope(mu, soft):
     return (br*br+bi*bi) + 2*(ar*br+ai*bi)
 
 
-def _grid(device):
-    m = torch.arange(128, dtype=torch.double, device=device)
-    g = -(m * (math.pi / 128.)).cos()
-    g[0], g[64] = -1., 0.
+def _grid(device, bits=8):
+    if type(bits) is not int or not 4 <= bits <= 10:
+        raise ValueError("bits must be an integer from 4 to 10")
+    half = 1 << (bits - 1)
+    m = torch.arange(half, dtype=torch.double, device=device)
+    g = -(m * (math.pi / half)).cos()
+    g[0], g[half // 2] = -1., 0.
     return g
 
 
+def _phase_table(grid):
+    states = 2 * grid.numel()
+    phase = torch.arange(states, device=grid.device, dtype=torch.double) * (math.pi / states)
+    return phase, torch.cat((grid, grid.new_ones(1), grid[1:].flip(0)))
+
+
+def _acceptance(z, scale, cut, temp, phase, bins):
+    angle = .5 * torch.acos((-z / scale.clamp_min(1e-30)).clamp(-1, 1))
+    w = (phase - angle[:, None]).sin_().square_().clamp_min_(1e-26).reciprocal_()
+    a = scale[:, None] * bins - cut
+    a = (a / temp).clamp(-80., 0.).exp() if temp is not None else (a > 0.).double()
+    return ((w * a).sum(1) / w.sum(1)).clamp(0., 1.)
+
+
+@torch.no_grad()
+def address_probabilities(scores, scales, cutoff, *, temperature=None, bits=8):
+    """Compute the nomination law of one bucket from its projected scores.
+
+    The scale of each score is the query norm times the centered Key norm
+    divided by sqrt(128). A positive temperature selects the first-stage
+    Boltzmann rule. Omit it to obtain the hard recheck distribution.
+    The streaming selector does not need this materialized distribution.
+    """
+    if scores.ndim != 1 or scores.numel() == 0 or scores.shape != scales.shape:
+        raise ValueError("Expected nonempty 1D scores and matching scales")
+    if scores.device != scales.device or scores.is_complex() or scales.is_complex():
+        raise ValueError("Expected real scores and scales on the same device")
+    z, scale = scores.double(), scales.double()
+    if (not torch.isfinite(z).all() or not torch.isfinite(scale).all()
+            or (scale < 0).any() or not math.isfinite(cutoff)):
+        raise ValueError("Expected finite inputs and nonnegative scales")
+    if temperature is not None and (not math.isfinite(temperature) or temperature <= 0):
+        raise ValueError("temperature must be finite and positive")
+    phase, bins = _phase_table(_grid(z.device, bits))
+    flag = torch.cat([_acceptance(x, r, cutoff, temperature, phase, bins)
+                      for x, r in zip(z.split(4096), scale.split(4096))])
+    mu = flag.mean()
+    prob = (1 + _slope(mu, temperature is not None) * (flag - mu)).clamp_min(0.)
+    return prob / prob.sum()
+
+
 def _reference(keys, ids, group, width, u, center, query, norm, cut, temp, grid, soft):
-    # Literal 256-bin PyTorch reference. Only one candidate per bucket is live.
-    m = torch.arange(256, device=keys.device, dtype=torch.double)
-    phase = m * (math.pi/256.)
-    bins = torch.cat((grid, grid.new_ones(1), grid[1:].flip(0)))
+    # Stream one candidate per bucket while summing over the phase register.
+    phase, bins = _phase_table(grid)
+    cutoff = cut[group]
+    temperature = temp[group] if soft else None
     total = torch.zeros_like(width, dtype=torch.double)
     for i, idx in enumerate(ids):
         key = keys[group, idx]
         v = key.double() - center[group, 0]
         z = (v * query[group]).sum(-1) / math.sqrt(D)
         scale = norm[group, 0] * v.norm(dim=1)
-        angle = .5*torch.acos((-z/scale.clamp_min(1e-30)).clamp(-1, 1))
-        w = (phase - angle[:, None]).sin_().square_().clamp_min_(1e-26).reciprocal_()
-        a = scale[:, None] * bins - cut[group]
-        a = (a/temp[group]).clamp(-80., 0.).exp() if soft else (a > 0.).double()
-        y = ((w*a).sum(1)/w.sum(1)).clamp(0., 1.)
+        y = _acceptance(z, scale, cutoff, temperature, phase, bins)
         total = torch.where(i < width, total+y, total)
         if i == 0:
             pos = idx.expand(3, -1).clone()
@@ -161,8 +247,9 @@ def _route(z, rule, seed, p):
 
 
 @torch.no_grad()
-def select(p, read, src, arm, seed, *, backend='auto'):
-    """R52-compatible entry point. read(idx) must gather from src [G,capacity,128].
+def select(p, read, src, arm, seed, *, backend='auto', bits=8, rechecks=None):
+    """read(idx) must gather from src [G, prefix, 128]. Only CC allows an
+    override for the number of fresh classical candidates at the second stage.
     Returns positions, retained keys, scores and access counts. Inference only.
     """
     if arm not in ARMS or backend not in ('triton', 'torch', 'auto'):
@@ -170,13 +257,20 @@ def select(p, read, src, arm, seed, *, backend='auto'):
     if (src.ndim != 3 or len(p.j) != B or src.shape[0] != p.G or src.shape[1] < p.n
             or src.shape[2] != D or p.w_min < 10 or src.device != p.w.device):
         raise ValueError("The cache and the prepared 128-bucket geometry must match")
-    fast = src.is_cuda and src.dtype == torch.bfloat16 and src.stride()[1:] == (D, 1)
+    if type(bits) is not int or not 4 <= bits <= 10:
+        raise ValueError("bits must be an integer from 4 to 10")
+    if rechecks is not None and (arm != 'CC' or type(rechecks) is not int or not 5 <= rechecks <= 10):
+        raise ValueError("Only CC accepts rechecks, an integer from 5 to 10")
+    k2 = rechecks if rechecks is not None else (6 if arm == 'C6' else 5)
+    if p.w_min < 3 + k2:
+        raise ValueError("The smallest bucket cannot supply that many distinct probes")
+    fast = (bits == 8 and src.is_cuda and src.dtype == torch.bfloat16
+            and src.stride()[1:] == (D, 1))
     if backend == 'auto':
         backend = 'triton' if fast and find_spec('triton') is not None and torch.version.cuda else 'torch'
     if backend == 'triton' and not fast:
-        raise ValueError("Triton requires CUDA BF16 keys with contiguous rows")
-    grid = _grid(src.device) if 'Q' in arm or arm in ('CA', 'CI', 'CR') else None
-    k2 = 6 if arm == 'C6' else 5
+        raise ValueError("Triton requires 8 bits and CUDA BF16 keys with contiguous rows")
+    grid = _grid(src.device, bits) if 'Q' in arm or arm in ('CA', 'CI', 'CR') else None
     first_q = arm[0] == 'Q'
     extra = None
     if first_q:
@@ -228,10 +322,15 @@ def select(p, read, src, arm, seed, *, backend='auto'):
                              cap=3+k2)
 
 
-def choose(keys, queries, thresholds, arm='CQ', seed=1, *, backend='auto'):
-    """Return sorted history positions [G,480], including 32 sinks and 320 recent keys."""
-    p = prepare(keys, queries, thresholds)
+@torch.no_grad()
+def choose(keys, queries, thresholds, arm="CQ", seed=1, *, backend="auto",
+           layout=KVLayout(), priority=None, bits=8, rechecks=None):
+    """Return original prefix indices in order, shaped [groups, layout.capacity]."""
+    p = prepare(keys, queries, thresholds, layout=layout, priority=priority)
+
     def read(idx):
         return keys.gather(1, idx[:, :, None].expand(-1, -1, D))
-    pos, _, _, _ = select(p, read, keys, arm, seed, backend=backend)
+
+    pos, _, _, _ = select(p, read, keys, arm, seed, backend=backend,
+                           bits=bits, rechecks=rechecks)
     return torch.cat([p.anchor.expand(p.G, -1), pos], dim=1).sort(dim=1).values

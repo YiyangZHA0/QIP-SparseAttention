@@ -1,58 +1,115 @@
 # QIP-SparseAttention
 
-**Direct Key sampling for sparse attention with finite-precision quantum inner products.**
+Direct Key index sampling for sparse attention with finite-precision quantum inner products (QIP).
 
-This research code simulates quantum address measurements on classical hardware. It combines the CPU readout from [Xiong et al., CVPR 2024](https://openaccess.thecvf.com/content/CVPR2024/papers/Xiong_Circuit_Design_and_Efficient_Simulation_of_Quantum_Inner_Product_and_CVPR_2024_paper.pdf) with a separate two-stage selector for long-context KV caches. The selector can use classical probes, quantum sampling, or a mixture of the two. It operates on a prefix after prefill.
+This package selects a subset of a long prefix after prefill. It keeps the beginning, recent tokens and optional text evidence, then samples one additional position from each of 128 interleaved buckets. Each layer and KV head selects its own positions. PyTorch and an optional Triton kernel simulate quantum measurements on classical hardware.
 
 ## Quick start
 
-Run these commands in a Python environment containing PyTorch. The CPU path uses PyTorch alone. The fused path uses Triton on NVIDIA CUDA with contiguous BF16 rows. The recorded GPU tests used PyTorch 2.14.0a0 (nv26.08) and Triton 3.8.0.
+Use Python 3.10 or later with PyTorch 2.5 or later. Run this command from the repository root.
 
 ```sh
-python -m pip install -e .
-python -m unittest discover -s tests -v
-python -m benchmarks.smoke
+python -m pip install .
 ```
 
-Use a single prefix per call. A group corresponds to one layer and KV head. Supply post-rotation queries stacked across heads and probe positions. This example uses synthetic tensors and an illustrative calibration multiplier.
+This example uses two synthetic KV groups and a synthetic priority vector. The scalar threshold is illustrative.
 
 ```python
 import torch
-from qip_sparse_attention import compact
+from qip_sparse_attention import QWEN_LAYOUT, attend, compact
 
 torch.set_num_threads(1)
 rng = torch.Generator().manual_seed(11)
-k, v = torch.randn(2, 2, 4096, 128, generator=rng).bfloat16()
-probes = torch.randn(2, 8, 128, generator=rng)
-positions, kc, vc, bias, counters = compact(k, v, probes, 1.5, arm="CQ", seed=49)
-assert positions.shape == bias.shape == (2, 480)
-assert kc.shape == vc.shape == (2, 480, 128)
-print(counters)
+k, v = torch.randn(2, 2, 4096, 128, generator=rng)
+probes = torch.randn(2, 28, 128, generator=rng)
+priority = torch.rand(4096, generator=rng)
+
+positions, kc, vc, bias, counts = compact(
+    k, v, probes, 1.5, arm="CQ", seed=49,
+    layout=QWEN_LAYOUT, priority=priority, bits=8,
+)
+assert positions.shape == bias.shape == (2, 1120)
+assert kc.shape == vc.shape == (2, 1120, 128)
+assert counts["ideal"] == 2 * 864
+
+# One step over the retained prefix and the current token.
+query = torch.randn(2, 7, 128, generator=rng)
+key, value = torch.randn(2, 2, 1, 128, generator=rng)
+out = attend(query, torch.cat([kc, key], 1), torch.cat([vc, value], 1), bias)
+assert out.shape == query.shape
 ```
 
-The compact cache retains 32 initial tokens and 320 recent tokens. Each of the 128 interleaved buckets contributes one additional Key and its matching Value. Append the uncompressed prompt suffix and new tokens separately. Preserve logical positions for future rotary embeddings. The output bias is an additive correction of half the log bucket width on the selected rows, with zero at fixed positions. Add zero bias for new tokens. The selector expects 128-dimensional Keys and at least 1,632 prefix positions.
+## Prefix layout
 
-## Selection policy
+| Layout | Initial | Recent | Evidence | Bucket winners | Total | Log-width multiplier |
+|---|---:|---:|---:|---:|---:|---:|
+| `KVLayout()` (default) | 32 | 320 | 0 | 128 | 480 | 0.5 |
+| `QWEN_SMALL` | 32 | 128 | 192 | 128 | 480 | 0 |
+| `QWEN_LAYOUT` | 32 | 128 | 832 | 128 | 1,120 | 0.5 |
 
-* **CC** draws three distinct classical candidates in each bucket and keeps the best. The weakest 96 winners per group receive five more distinct probes.
-* **CQ** starts with the same classical winner and uses an 8-bit quantum address sampler for the recheck. Retain the higher-scoring candidate.
-* **QQ** uses quantum sampling at both stages. The first stage uses a Boltzmann acceptance function and one amplification step. The second uses a hard threshold with a two-step fixed-point schedule.
-* **QC** draws a quantum candidate and rechecks it with five distinct classical candidates.
-* **CA**, **CR** and **CI** split 96 rechecks evenly across the two methods. CA assigns the 48 weakest buckets to classical probes. CR assigns randomly and CI reverses CA.
-* **C6** is a classical control with six fresh probes during rechecking.
+For a custom layout, use `KVLayout(capacity=1120, recent=128, shift=0.5)`. Keep at least 128 recent tokens for calibration. The prefix must have at least `capacity - 128 + 128 * max(10, 3 + k)` tokens, where the default recheck budget `k` is 5. Use full attention for shorter prefixes.
 
-All policies except C6 use 864 ideal query units per group. C6 uses 960. The simulator scans each active quantum bucket to generate a draw. The source counter tracks valid candidate rows in that model. Its units differ from hardware memory transactions and bytes. Calibration and packing are excluded from these counters.
+For layouts with evidence slots, provide a finite score for each prefix token in a shared one-dimensional `priority` vector. Higher scores win and ties favor earlier positions. The remaining positions stay in chronological order before interleaving. For the default layout, omit `priority`.
 
-## Implementation and evidence
+## Qwen2.5-7B base integration
 
-| Location | Contents |
-|---|---|
-| [CPU simulator](cpu_qip/README.md) | Pinned upstream C++ source and MIT notice, optimized build, and seeded CPU tests |
-| [Selector](qip_sparse_attention/selector.py) | Two-stage routing and a 256-bin PyTorch reference implementation |
-| [Fused kernel](qip_sparse_attention/_triton.py) | Paired phases, streamed reservoir sampling and compact second-stage reads |
-| [Cache](qip_sparse_attention/cache.py) | Compact KV tensors and aligned logit bias |
-| [Benchmark notes](benchmarks/README.md) | Protocol, recorded measurements and limitations |
+Use one sequence at a time. Provide post-RoPE prefix Keys and their Values in layer-major, KV-head-major order. Keep the question suffix separate. The model has 28 layers, 4 KV heads per layer and 7 query heads per KV head.
 
-The CPU sampler accepts precomputed scores. The GPU simulator samples indices and uses a different code path. Their speedups measure different operations. Neither timing measures quantum hardware. The archive replay uses held-out evaluation inputs for engineering checks only. It does not train a model, compute new QA scores or establish a deployment speedup.
+* `group_queries(q)` takes question queries shaped `[28, 4, 7, time, 128]`. Supply at least four prefilled question positions, ending just before the first decoding input. It collects four positions from the latest 13 or fewer tokens and returns `[112, 28, 128]`.
+* `QWEN_THRESHOLDS` holds 112 frozen, signed cutoffs in units of the tail RMS. Other models need their own calibration. The reference implementation uses double precision internally and supports CPU or CUDA.
+* `evidence_scores(text, question, offsets)` ranks tokens with a frozen linear sentence scorer. The document format uses consecutive blocks such as `Passage 1:\nTitle\nBody` on separate lines. Exclude the question suffix from the document. Supply one half-open character span per prefix token relative to the document. Use tokenizer offsets from the original prompt to preserve token boundaries.
 
-This is a source snapshot of the core implementation. Model weights, benchmark passages, private research history and the original R52 execution environment are excluded. The original C++ source retains its [upstream MIT license](cpu_qip/reference/qip_cvpr24/LICENSE).
+Use the same group order for all tensors in the following adapter.
+
+```python
+from qip_sparse_attention import (
+    QWEN_LAYOUT, QWEN_THRESHOLDS, compact, evidence_scores, group_queries,
+)
+
+def compress_prefix(keys, values, question_queries, text, question, offsets, seed):
+    # keys and values have shape [28, 4, prefix_length, 128].
+    return compact(
+        keys.flatten(0, 1), values.flatten(0, 1),
+        group_queries(question_queries), QWEN_THRESHOLDS,
+        arm="CQ", seed=seed, layout=QWEN_LAYOUT,
+        priority=evidence_scores(text, question, offsets),
+    )
+```
+
+The returned positions are the original sorted indices. Keep logical RoPE positions unchanged. Append the uncompressed question suffix and all visible generated tokens to each group's compact cache. The additive bias is zero for fixed positions and `shift * log(bucket_width)` for each winner. The `attend` helper zero-extends it for appended tokens and computes one grouped attention step. Pass only visible rows, excluding unused cache capacity. Use `choose` to obtain indices alone.
+
+## Selection and accounting
+
+| Policy | First nomination | Recheck of the weakest 96 buckets |
+|---|---|---|
+| `CC` | Best of 3 distinct classical probes | Best of 5 fresh probes by default. Set `rechecks=5` through `10` |
+| `C6` | Same as CC | Six fresh probes |
+| `CQ` | Same as CC | One hard-threshold QIP address draw |
+| `QQ` | One Boltzmann QIP address draw | One hard-threshold QIP address draw |
+| `QC` | One Boltzmann QIP address draw | Five fresh classical probes |
+| `CA`, `CR`, `CI` | Same as CC | Split the 96 rechecks evenly. Assign classical probes to the weakest 48, a random 48, or the stronger 48, respectively |
+
+The higher-scoring candidate survives. Quantum nominations can repeat an address. Set `bits=4` through `10` to change the phase readout resolution. The default `backend="auto"` uses Triton for 8-bit sampling on CUDA BF16 Keys with contiguous rows when available. Other cases use PyTorch. Explicit `backend="triton"` requires the supported configuration.
+
+`address_probabilities(scores, scales, cutoff, bits=8)` computes the hard recheck distribution for one bucket. For the first stage use `cutoff=2*rms` and `temperature=0.6*rms`. This helper accepts precomputed projections. The online sampler streams candidate Keys without constructing a full score table.
+
+Counters sum over groups. The default budget is 384 initial units plus 480 recheck units per group. `ideal` counts these abstract calls and `cap` is the maximum per bucket. `extra_if_fetch` gives the additional charge if each quantum nomination incurs one address retrieval. `source` counts valid candidate Key rows read in the simulation. The simulator scans the active quantum buckets. These counters exclude text scoring, calibration, packing and hardware-specific loading or gate costs.
+
+## Optional scalar readout
+
+[The C++ source](qip_sparse_attention/cpu_readout.cpp) implements a separate optimized CPU readout for normalized inner products. It derives from [Hao Xiong's QIP simulator](https://github.com/ShawXh/qip_cvpr24/tree/6cddc89e0cc343dd4f650fc5bf965025539cd985) and retains the upstream MIT notice. See [Xiong et al., CVPR 2024](https://openaccess.thecvf.com/content/CVPR2024/papers/Xiong_Circuit_Design_and_Efficient_Simulation_of_Quantum_Inner_Product_and_CVPR_2024_paper.pdf) for the underlying circuit and simulation.
+
+To build it on demand, install Ninja and a C++17 compiler. Use a Python environment with a space-free installation path. The operation updates a detached, contiguous CPU float32 tensor in place. The number of shots is `2 * sample_times + 1`. Aggregation accepts `"mode"` or `"avg"`.
+
+```python
+from pathlib import Path
+import torch
+from torch.utils.cpp_extension import load
+import qip_sparse_attention as qip
+
+source = Path(qip.__file__).with_name("cpu_readout.cpp")
+readout = load(name="qip_readout", sources=[str(source)], extra_cflags=["-O3"])
+readout.set_seed(1)
+x = torch.tensor([-0.7, 0.1, 0.9], dtype=torch.float32)
+readout.qip(x, bits=8, sample_times=1, mode="mode")
+```
